@@ -1,0 +1,391 @@
+name: 0_ Deploy private ECS Ecosystem (optional)
+
+# OPTIONAL. Most demos never run this workflow: they join the shared ECS
+# Ecosystem that verana-deploy runs on each network, and workflow 1 is their
+# first step.
+#
+# Run it only on a vs/<network>-<name> branch that sets OWN_ECS_ECOSYSTEM="true"
+# in ecs-ecosystem/config.env. It gives that branch its own ECS Ecosystem: an
+# ECS Ecosystem agent that owns the five ECS schemas, and an ECS Organization
+# credential issuer in a second Corporation. Workflows 1 to 6 of the same branch
+# then use them instead of the shared ones. See "Optional: a private ECS
+# Ecosystem" in README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      step:
+        description: "Which step to run"
+        required: true
+        type: choice
+        options:
+          - bootstrap-corporations
+          - deploy
+          - create-ecs-schemas
+          - onboard-org-issuer
+          - onboard-ecs-ecosystem
+          - all
+        default: all
+      ecs-ecosystem-corporation-id:
+        description: >-
+          Corporation of the ECS Ecosystem. Leave it empty on a fresh setup and
+          "bootstrap-corporations" creates one.
+        required: false
+        type: string
+      org-issuer-corporation-id:
+        description: >-
+          Corporation of the ECS Organization issuer. Leave it empty on a fresh
+          setup and "bootstrap-corporations" creates one.
+        required: false
+        type: string
+
+jobs:
+  deploy-ecs-ecosystem:
+    name: Deploy private ECS Ecosystem
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      # A private ECS Ecosystem belongs to one demo branch. main always uses the
+      # shared ECS Ecosystem.
+      - name: Validate branch and extract network
+        run: |
+          BRANCH="${GITHUB_REF_NAME}"
+          if [[ "$BRANCH" =~ ^vs/(testnet|devnet)- ]]; then
+            SUFFIX="${BRANCH#vs/}"
+            NETWORK="${SUFFIX%%-*}"
+            VS_NAME="${SUFFIX#*-}"
+          else
+            echo "::error::This optional workflow runs only on a vs/devnet-<name> or vs/testnet-<name> branch (current: $BRANCH). main uses the shared ECS Ecosystem."
+            exit 1
+          fi
+          echo "NETWORK=${NETWORK}" >> "$GITHUB_ENV"
+          echo "VS_NAME=${VS_NAME}" >> "$GITHUB_ENV"
+          echo "CHART_NAMESPACE=${{ secrets.K8S_NAMESPACE }}" >> "$GITHUB_ENV"
+          echo "Branch: $BRANCH — Network: $NETWORK — Service: $VS_NAME"
+
+      - name: Load configuration
+        run: |
+          set -a
+          source ecs-ecosystem/config.env
+          set +a
+          if [ "$OWN_ECS_ECOSYSTEM" != "true" ]; then
+            echo "::error::OWN_ECS_ECOSYSTEM is not \"true\" in ecs-ecosystem/config.env, so this branch uses the shared ECS Ecosystem and this workflow has nothing to do."
+            exit 1
+          fi
+          while IFS= read -r line; do
+            key="${line%%=*}"
+            echo "${key}=${!key}" >> "$GITHUB_ENV"
+          done < <(grep -E '^[A-Z_]+=' ecs-ecosystem/config.env)
+          if [ -n "${{ inputs.ecs-ecosystem-corporation-id }}" ]; then
+            echo "ECS_ECOSYSTEM_CORPORATION_ID=${{ inputs.ecs-ecosystem-corporation-id }}" >> "$GITHUB_ENV"
+          fi
+          if [ -n "${{ inputs.org-issuer-corporation-id }}" ]; then
+            echo "ECS_ORG_ISSUER_CORPORATION_ID=${{ inputs.org-issuer-corporation-id }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          cat > ~/.kube/config <<'KUBEEOF'
+          ${{ secrets.KUBECONFIG_VERANA_DEV }}
+          KUBEEOF
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d # v5.1.0
+        with:
+          version: 'v1.29.9'
+
+      - name: Install veranad
+        run: |
+          VERANAD_VERSION="v0.10.6"
+          curl -sfL "https://github.com/verana-labs/verana-node/releases/download/${VERANAD_VERSION}/veranad-linux-amd64" \
+            -o /usr/local/bin/veranad
+          chmod +x /usr/local/bin/veranad
+          veranad version
+
+      # One operator for both Corporations: ORGANIZATION_VS_MNEMONIC, the only
+      # Verana secret of this repository, which may operate any number of
+      # Corporations. Each agent gets its own account, made on the first run and
+      # kept in the Kubernetes secret <release>-verana-account. The chain forbids
+      # one account from holding both authorization types.
+      - name: Import accounts
+        env:
+          OPERATOR_MNEMONIC: ${{ secrets.ORGANIZATION_VS_MNEMONIC }}
+        run: |
+          if [ -z "$OPERATOR_MNEMONIC" ]; then
+            echo "::error::Repository secret ORGANIZATION_VS_MNEMONIC is empty."
+            exit 1
+          fi
+          echo "$OPERATOR_MNEMONIC" | veranad keys add "$ECS_OPERATOR_ACC" --recover --keyring-backend test > /dev/null
+          USER_ACC_ADDR=$(veranad keys show "$ECS_OPERATOR_ACC" -a --keyring-backend test)
+          echo "USER_ACC=${ECS_OPERATOR_ACC}" >> "$GITHUB_ENV"
+          echo "USER_ACC_ADDR=${USER_ACC_ADDR}" >> "$GITHUB_ENV"
+          echo "Corporation operator: ${USER_ACC_ADDR}"
+
+          source common/common.sh
+          ensure_agent_account "ecs-ecosystem-${VS_NAME}" "$ECS_ECOSYSTEM_AGENT_ACC"
+          echo "ECS_ECOSYSTEM_AGENT_ADDR=${AGENT_ADDR}" >> "$GITHUB_ENV"
+          ensure_agent_account "ecs-org-issuer-${VS_NAME}" "$ECS_ORG_ISSUER_AGENT_ACC"
+          echo "ECS_ORG_ISSUER_AGENT_ADDR=${AGENT_ADDR}" >> "$GITHUB_ENV"
+
+      # -----------------------------------------------------------------------
+      # BOOTSTRAP-CORPORATIONS: one Corporation per agent
+      # -----------------------------------------------------------------------
+      # The operator account pays for this: fund it first
+      # (common/faucet-fund.sh). An id that the chain no longer holds is
+      # replaced, so one "all" run works on a fresh chain.
+      - name: Bootstrap Corporations
+        if: inputs.step == 'bootstrap-corporations' || inputs.step == 'all'
+        run: |
+          source common/common.sh
+          source ecs-ecosystem/scripts/ecs.sh
+          set_network_vars "$NETWORK"
+
+          bootstrap() {
+            local var=$1 did=$2 doc_url=$3 doc_digest=$4
+            local id="${!var:-}"
+            if [ -n "$id" ] && resolve_corporation "$id"; then
+              ok "$var=$id exists — keeping it"
+            else
+              [ -n "$id" ] && warn "The chain holds no Corporation $id — creating a new one"
+              create_corporation "$did" "$doc_url" "$doc_digest"
+              id="$CORPORATION_ID"
+              echo "::notice::Corporation created: ${var}=${id}"
+            fi
+            ensure_operator_authorization "$CORPORATION" "$USER_ACC_ADDR" "$OA_MSGS_ECOSYSTEM"
+            echo "${var}=${id}" >> "$GITHUB_ENV"
+            echo "::notice::Set ${var}=\"\${${var}:-${id}}\" in ecs-ecosystem/config.env to keep it across runs."
+          }
+
+          bootstrap ECS_ECOSYSTEM_CORPORATION_ID "did:example:ecs-ecosystem-${VS_NAME}-${CHAIN_ID}" \
+            "$ECS_GF_DOC_URL" "$ECS_GF_DOC_DIGEST"
+
+          bootstrap ECS_ORG_ISSUER_CORPORATION_ID "did:example:ecs-org-issuer-${VS_NAME}-${CHAIN_ID}" \
+            "$ECS_ORG_ISSUER_GF_DOC_URL" ""
+
+      # -----------------------------------------------------------------------
+      # DEPLOY: both agents
+      # -----------------------------------------------------------------------
+      # The ECS Ecosystem agent trusts the ECS Ecosystem it defines, so its chart
+      # names its own DID. That DID exists only after the first start: deploy,
+      # read it, and deploy again when it differs. The changed value restarts the
+      # pod. The DID stays the same as long as the PVC lives.
+      - name: Deploy agents
+        if: inputs.step == 'deploy' || inputs.step == 'all'
+        run: |
+          source common/common.sh
+          source ecs-ecosystem/scripts/ecs.sh
+          if [ -z "${ECS_ECOSYSTEM_CORPORATION_ID:-}" ] || [ -z "${ECS_ORG_ISSUER_CORPORATION_ID:-}" ]; then
+            echo "::error::Both Corporation ids are needed. Run 'bootstrap-corporations' first, or pass them as inputs."
+            exit 1
+          fi
+
+          WORK=$(mktemp -d)
+          ECO_RELEASE="ecs-ecosystem-${VS_NAME}"
+          ECO_DID=$(read_agent_did "$ECO_RELEASE" 3100 2>/dev/null || true)
+
+          render_deployment ecs-ecosystem/deployment.yaml "$ECS_ECOSYSTEM_CORPORATION_ID" "$ECO_DID" "$WORK/ecs-ecosystem"
+          helm_deploy "$WORK/ecs-ecosystem"
+          NEW_DID=$(read_agent_did "$ECO_RELEASE" 3100)
+          if [ "$NEW_DID" != "$ECO_DID" ]; then
+            log "The ECS Ecosystem DID is $NEW_DID — deploying again so the agent trusts it"
+            ECO_DID="$NEW_DID"
+            render_deployment ecs-ecosystem/deployment.yaml "$ECS_ECOSYSTEM_CORPORATION_ID" "$ECO_DID" "$WORK/ecs-ecosystem"
+            helm_deploy "$WORK/ecs-ecosystem"
+          fi
+          ok "ECS Ecosystem DID: $ECO_DID"
+          echo "ECS_ECOSYSTEM_DID=${ECO_DID}" >> "$GITHUB_ENV"
+
+          render_deployment ecs-org-issuer/deployment.yaml "$ECS_ORG_ISSUER_CORPORATION_ID" "$ECO_DID" "$WORK/ecs-org-issuer"
+          helm_deploy "$WORK/ecs-org-issuer"
+          ok "ECS Organization issuer DID: $(read_agent_did "ecs-org-issuer-${VS_NAME}" 3101)"
+
+      # -----------------------------------------------------------------------
+      # CREATE-ECS-SCHEMAS: the Ecosystem, the five ECS schemas and their roots
+      # -----------------------------------------------------------------------
+      # Modes as in the shared ECS Ecosystem: Organization, Persona and UserAgent
+      # are ECOSYSTEM-governed; Service is OPEN, so every service self-creates its
+      # ISSUER entry; Badge is issuer OPEN and holder PERMISSIONLESS. The agent
+      # publishes a VTJSC for each schema by itself.
+      - name: Create ECS schemas
+        if: inputs.step == 'create-ecs-schemas' || inputs.step == 'all'
+        run: |
+          source common/common.sh
+          source ecs-ecosystem/scripts/ecs.sh
+          set_network_vars "$NETWORK"
+          [ -n "$ECS_ECOSYSTEM_DID" ] || { err "The ECS Ecosystem DID is unknown. Run 'deploy' first."; exit 1; }
+
+          resolve_corporation "$ECS_ECOSYSTEM_CORPORATION_ID"
+
+          if ECOSYSTEM_ID=$(find_ecosystem_for_did "$ECS_ECOSYSTEM_CORPORATION_ID" "$ECS_ECOSYSTEM_DID"); then
+            ok "Ecosystem exists: id=$ECOSYSTEM_ID"
+          else
+            create_ecosystem "$CORPORATION" "$ECS_ECOSYSTEM_DID" "$ECS_GF_DOC_URL" "$ECS_GF_DOC_DIGEST"
+          fi
+
+          ensure_ecs_schema OrganizationCredential "$ECS_SCHEMA_ORG_URL" \
+            "$ONBOARDING_MODE_ECOSYSTEM" "$ONBOARDING_MODE_OPEN" "$HOLDER_MODE_ISSUER_OP"
+          ensure_ecs_schema PersonaCredential "$ECS_SCHEMA_PERSONA_URL" \
+            "$ONBOARDING_MODE_ECOSYSTEM" "$ONBOARDING_MODE_OPEN" "$HOLDER_MODE_ISSUER_OP"
+          ensure_ecs_schema ServiceCredential "$ECS_SCHEMA_SERVICE_URL" \
+            "$ONBOARDING_MODE_OPEN" "$ONBOARDING_MODE_OPEN" "$HOLDER_MODE_ISSUER_OP"
+          ensure_ecs_schema UserAgentCredential "$ECS_SCHEMA_UA_URL" \
+            "$ONBOARDING_MODE_ECOSYSTEM" "$ONBOARDING_MODE_OPEN" "$HOLDER_MODE_ISSUER_OP"
+          ensure_ecs_schema BadgeCredential "$ECS_SCHEMA_BADGE_URL" \
+            "$ONBOARDING_MODE_OPEN" "$ONBOARDING_MODE_OPEN" "$HOLDER_MODE_PERMISSIONLESS"
+
+      # -----------------------------------------------------------------------
+      # ONBOARD-ORG-ISSUER: the issuer's ISSUER entry on the Organization schema
+      # -----------------------------------------------------------------------
+      # The issuer Corporation requests the entry; the ECS Ecosystem Corporation
+      # validates it, because it controls the root. The issuer also self-creates
+      # its Service ISSUER entry (OPEN) to anchor its own Service credential.
+      - name: Onboard the Organization issuer
+        if: inputs.step == 'onboard-org-issuer' || inputs.step == 'all'
+        run: |
+          source common/common.sh
+          source ecs-ecosystem/scripts/ecs.sh
+          set_network_vars "$NETWORK"
+
+          ECOSYSTEM_ID=$(find_ecosystem_for_did "$ECS_ECOSYSTEM_CORPORATION_ID" "$ECS_ECOSYSTEM_DID") || {
+            err "No Ecosystem controlled by $ECS_ECOSYSTEM_DID. Run 'create-ecs-schemas' first."; exit 1; }
+          ORG_SCHEMA_ID=$(ecs_schema_id "$ECOSYSTEM_ID" OrganizationCredential)
+          SERVICE_SCHEMA_ID=$(ecs_schema_id "$ECOSYSTEM_ID" ServiceCredential)
+          ORG_ROOT_ID=$(ecs_root_id "$ORG_SCHEMA_ID" "$ECS_ECOSYSTEM_DID")
+          SERVICE_ROOT_ID=$(ecs_root_id "$SERVICE_SCHEMA_ID" "$ECS_ECOSYSTEM_DID")
+          if [ -z "$ORG_ROOT_ID" ] || [ -z "$SERVICE_ROOT_ID" ]; then
+            err "The Organization and Service schemas or their roots are missing. Run 'create-ecs-schemas' first."
+            exit 1
+          fi
+
+          ISSUER_DID=$(fetch_did_from_log "$ECS_ORG_ISSUER_PUBLIC_URL") || {
+            err "Could not read the issuer DID from $ECS_ORG_ISSUER_PUBLIC_URL. Run 'deploy' first."; exit 1; }
+          ok "Organization issuer DID: $ISSUER_DID"
+
+          # --- Issuer side ------------------------------------------------------
+          resolve_corporation "$ECS_ORG_ISSUER_CORPORATION_ID"
+          ISSUER_CORPORATION="$CORPORATION"
+
+          ENTRY=$(find_participant_with_vs_operator "$ORG_SCHEMA_ID" "$PP_ROLE_ISSUER" "$ISSUER_DID")
+          ISSUER_PARTICIPANT_ID=$(echo "$ENTRY" | cut -f1)
+          if [ -z "$ISSUER_PARTICIPANT_ID" ]; then
+            ISSUER_PARTICIPANT_ID=$(start_participant_op "$ISSUER_CORPORATION" "$PP_ROLE_ISSUER" "$ORG_ROOT_ID" \
+              "$ISSUER_DID" "$ECS_ORG_ISSUER_AGENT_ADDR" "$VSOA_ISSUER")
+          elif [ "$(echo "$ENTRY" | cut -f2)" != "$ECS_ORG_ISSUER_AGENT_ADDR" ]; then
+            err "Organization ISSUER entry $ISSUER_PARTICIPANT_ID names another vs_operator. Revoke it and run again."
+            exit 1
+          else
+            ok "Organization ISSUER entry exists: id=$ISSUER_PARTICIPANT_ID"
+          fi
+
+          if find_participant_with_vs_operator "$SERVICE_SCHEMA_ID" "$PP_ROLE_ISSUER" "$ISSUER_DID" \
+              | grep -q "$ECS_ORG_ISSUER_AGENT_ADDR"; then
+            ok "Service ISSUER entry already names $ECS_ORG_ISSUER_AGENT_ADDR"
+          else
+            self_create_participant "$ISSUER_CORPORATION" "$PP_ROLE_ISSUER" "$SERVICE_ROOT_ID" "$ISSUER_DID" \
+              "$ECS_ORG_ISSUER_AGENT_ADDR" "$VSOA_ISSUER" > /dev/null
+          fi
+
+          # --- ECS Ecosystem side ----------------------------------------------
+          resolve_corporation "$ECS_ECOSYSTEM_CORPORATION_ID"
+          STATE=$(veranad query pp get-participant "$ISSUER_PARTICIPANT_ID" --node "$NODE_RPC" --output json 2>/dev/null \
+            | jq -r '.participant.op_state // empty')
+          if [ "$STATE" = "PENDING" ]; then
+            set_participant_validated "$CORPORATION" "$ISSUER_PARTICIPANT_ID"
+          else
+            ok "Organization ISSUER entry $ISSUER_PARTICIPANT_ID is ${STATE:-in an unknown state} — nothing to validate"
+          fi
+
+      # -----------------------------------------------------------------------
+      # ONBOARD-ECS-ECOSYSTEM: the ECS Ecosystem agent's own credentials
+      # -----------------------------------------------------------------------
+      # Like any Verifiable Service: a Service ISSUER entry to self-issue its
+      # Service credential, and a HOLDER onboarding against the issuer above for
+      # its Organization credential. The agent sends the request with its own
+      # ECS_CLAIMS_ORG_* claims; the issuer validates it here.
+      - name: Port-forward the Organization issuer admin API
+        if: inputs.step == 'onboard-ecs-ecosystem' || inputs.step == 'all'
+        run: |
+          kubectl port-forward -n "$CHART_NAMESPACE" "svc/ecs-org-issuer-${VS_NAME}" 3101:3000 &
+          echo "ECS_PF_PID=$!" >> "$GITHUB_ENV"
+          sleep 5
+          curl -sf http://localhost:3101/v2/agent/health/live > /dev/null || {
+            echo "::error::Port-forward to ecs-org-issuer-${VS_NAME} failed. Run 'deploy' first."
+            exit 1
+          }
+          echo "ECS_ORG_ISSUER_ADMIN_API=http://localhost:3101" >> "$GITHUB_ENV"
+
+      - name: Onboard the ECS Ecosystem agent
+        if: inputs.step == 'onboard-ecs-ecosystem' || inputs.step == 'all'
+        run: |
+          source common/common.sh
+          source ecs-ecosystem/scripts/ecs.sh
+          set_network_vars "$NETWORK"
+
+          ECOSYSTEM_ID=$(find_ecosystem_for_did "$ECS_ECOSYSTEM_CORPORATION_ID" "$ECS_ECOSYSTEM_DID") || {
+            err "No Ecosystem controlled by $ECS_ECOSYSTEM_DID. Run 'create-ecs-schemas' first."; exit 1; }
+          ORG_SCHEMA_ID=$(ecs_schema_id "$ECOSYSTEM_ID" OrganizationCredential)
+          SERVICE_SCHEMA_ID=$(ecs_schema_id "$ECOSYSTEM_ID" ServiceCredential)
+          SERVICE_ROOT_ID=$(ecs_root_id "$SERVICE_SCHEMA_ID" "$ECS_ECOSYSTEM_DID")
+          ISSUER_DID=$(fetch_did_from_log "$ECS_ORG_ISSUER_PUBLIC_URL")
+
+          resolve_corporation "$ECS_ECOSYSTEM_CORPORATION_ID"
+
+          if find_participant_with_vs_operator "$SERVICE_SCHEMA_ID" "$PP_ROLE_ISSUER" "$ECS_ECOSYSTEM_DID" \
+              | grep -q "$ECS_ECOSYSTEM_AGENT_ADDR"; then
+            ok "Service ISSUER entry already names $ECS_ECOSYSTEM_AGENT_ADDR"
+          else
+            self_create_participant "$CORPORATION" "$PP_ROLE_ISSUER" "$SERVICE_ROOT_ID" "$ECS_ECOSYSTEM_DID" \
+              "$ECS_ECOSYSTEM_AGENT_ADDR" "$VSOA_ISSUER" > /dev/null
+          fi
+
+          # The indexer lags the chain by a few blocks after the validation above.
+          ISSUER_PARTICIPANT_ID=""
+          for _ in $(seq 1 10); do
+            ISSUER_PARTICIPANT_ID=$(find_active_participant "$ORG_SCHEMA_ID" "$PP_IDX_ROLE_ISSUER" "$ISSUER_DID" || true)
+            [ -n "$ISSUER_PARTICIPANT_ID" ] && break
+            sleep 6
+          done
+          if [ -z "$ISSUER_PARTICIPANT_ID" ]; then
+            err "$ISSUER_DID holds no active ISSUER entry on the Organization schema. Run 'onboard-org-issuer' first."
+            exit 1
+          fi
+
+          if find_participant_with_vs_operator "$ORG_SCHEMA_ID" "$PP_ROLE_HOLDER" "$ECS_ECOSYSTEM_DID" \
+              | grep -q "$ECS_ECOSYSTEM_AGENT_ADDR"; then
+            ok "Organization HOLDER entry already names $ECS_ECOSYSTEM_AGENT_ADDR"
+          else
+            start_participant_op "$CORPORATION" "$PP_ROLE_HOLDER" "$ISSUER_PARTICIPANT_ID" "$ECS_ECOSYSTEM_DID" \
+              "$ECS_ECOSYSTEM_AGENT_ADDR" "$VSOA_HOLDER" > /dev/null
+            log "Waiting for the agent to send the onboarding request..."
+            sleep 20
+          fi
+
+          if has_completed_flow "$ECS_ORG_ISSUER_ADMIN_API" "$ECS_ECOSYSTEM_DID" "$ORG_SCHEMA_ID"; then
+            ok "Already validated — skipping"
+          else
+            validate_pending_flow "$ECS_ORG_ISSUER_ADMIN_API" "$ECS_ECOSYSTEM_DID" "$ORG_SCHEMA_ID" > /dev/null
+          fi
+
+      - name: Stop port-forwards
+        if: always()
+        run: |
+          [ -n "${ECS_PF_PID:-}" ] && kill "$ECS_PF_PID" 2>/dev/null || true
+          true
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Private ECS Ecosystem"
+            echo ""
+            echo "- **ECS Ecosystem:** https://ecs-ecosystem.${VS_NAME:-?}.demos.${NETWORK:-?}.verana.network/.well-known/did.json"
+            echo "- **Organization issuer:** https://ecs-org-issuer.${VS_NAME:-?}.demos.${NETWORK:-?}.verana.network/.well-known/did.json"
+            echo "- **ECS Ecosystem DID:** ${ECS_ECOSYSTEM_DID:-unknown}"
+            echo "- **ECS Ecosystem Corporation:** ${ECS_ECOSYSTEM_CORPORATION_ID:-unset}"
+            echo "- **Organization issuer Corporation:** ${ECS_ORG_ISSUER_CORPORATION_ID:-unset}"
+            echo ""
+            echo "Workflows 1 to 6 of this branch use this ECS Ecosystem."
+          } >> "$GITHUB_STEP_SUMMARY"

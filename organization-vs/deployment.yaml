@@ -77,13 +77,14 @@ extraEnv:
   # This agent's ONLY account. It is the vs_operator of the Participant entries
   # the workflow assigns to this DID, and it holds no OperatorAuthorization.
   # ORGANIZATION_VS_MNEMONIC stays with the workflow, which is the Corporation
-  # operator, so this MUST be a different account — the chain forbids one
-  # account from holding both authorization types.
+  # operator; the chain forbids one account from holding both authorization
+  # types. The workflow makes this account on the first deployment
+  # (ensure_agent_account) and keeps it in this secret only.
   - name: VERANA_ACCOUNT_MNEMONIC
     valueFrom:
       secretKeyRef:
-        name: organization-vs-secrets
-        key: ORGANIZATION_VS_AGENT_MNEMONIC
+        name: __VS_NAME__-verana-account
+        key: mnemonic
   # ECS credential claims [VSA-VTI-CFG-ENV-ECS]. The agent composes its own ECS
   # credentials from these. It sends the Organization claims on the onboarding
   # request it opens with ecs-org-issuer, which only validates them, and it

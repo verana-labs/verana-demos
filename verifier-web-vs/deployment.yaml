@@ -73,11 +73,14 @@ extraEnv:
     value: "0.01uvna"
   - name: USE_CORS
     value: "true"
+  # This agent's ONLY account, the vs_operator of its Participant entries. The
+  # workflow makes it on the first deployment (ensure_agent_account) and keeps
+  # it in this secret only; it never leaves the cluster.
   - name: VERANA_ACCOUNT_MNEMONIC
     valueFrom:
       secretKeyRef:
-        name: verifier-web-vs-secrets
-        key: VERIFIER_WEB_VS_AGENT_MNEMONIC
+        name: __CHILD_VS_NAME__-verana-account
+        key: mnemonic
   # ECS credential claims [VSA-VTI-CFG-ENV-ECS]. A delegated agent reads only
   # the service group: it sends these claims on the onboarding request it opens
   # with organization-vs, which validates them and issues the credential.

@@ -130,33 +130,33 @@ jobs:
           chmod +x /usr/local/bin/veranad
           veranad version
 
-      # ORGANIZATION_VS_MNEMONIC is the Corporation operator, which signs every
-      # transaction here. ORGANIZATION_VS_AGENT_MNEMONIC is the agent's own and
-      # only account, imported so the workflow can read its address and name it
-      # as the vs_operator of the Participant entries it assigns. The chain
-      # forbids one account from holding both authorization types, so the two
-      # secrets MUST hold different accounts.
-      - name: Import accounts from mnemonics
+      # ORGANIZATION_VS_MNEMONIC, the only Verana secret of this repository, is
+      # the Corporation operator, which signs every transaction here. The agent
+      # has its own and only account, the vs_operator of the Participant entries
+      # the workflow assigns: ensure_agent_account makes it on the first
+      # deployment and keeps it in the Kubernetes secret <release>-verana-account.
+      # The chain forbids one account from holding both authorization types.
+      - name: Import accounts
         env:
           OPERATOR_MNEMONIC: ${{ secrets.ORGANIZATION_VS_MNEMONIC }}
-          AGENT_MNEMONIC: ${{ secrets.ORGANIZATION_VS_AGENT_MNEMONIC }}
         run: |
           # An unset secret expands to an empty string, and `veranad keys add
           # --recover` then prints its usage text instead of a cause. Say it plainly.
-          for name in OPERATOR_MNEMONIC AGENT_MNEMONIC; do
-            if [ -z "${!name}" ]; then
-              echo "::error::Repository secret for ${name} is empty. Set ORGANIZATION_VS_MNEMONIC and ORGANIZATION_VS_AGENT_MNEMONIC as repository secrets (Settings -> Secrets and variables -> Actions -> Repository secrets). Environment secrets do not work here, because this job declares no environment."
-              exit 1
-            fi
-          done
-          echo "$OPERATOR_MNEMONIC" | veranad keys add "${{ env.USER_ACC }}" --recover --keyring-backend test
+          if [ -z "$OPERATOR_MNEMONIC" ]; then
+            echo "::error::Repository secret ORGANIZATION_VS_MNEMONIC is empty. Set it as a repository secret (Settings -> Secrets and variables -> Actions -> Repository secrets). Environment secrets do not work here, because this job declares no environment."
+            exit 1
+          fi
+          echo "$OPERATOR_MNEMONIC" | veranad keys add "${{ env.USER_ACC }}" --recover --keyring-backend test > /dev/null
           USER_ACC_ADDR=$(veranad keys show "${{ env.USER_ACC }}" -a --keyring-backend test)
           echo "USER_ACC_ADDR=${USER_ACC_ADDR}" >> "$GITHUB_ENV"
           echo "Corporation operator: ${USER_ACC_ADDR}"
-          echo "$AGENT_MNEMONIC" | veranad keys add "${{ env.AGENT_ACC }}" --recover --keyring-backend test
-          AGENT_ADDR=$(veranad keys show "${{ env.AGENT_ACC }}" -a --keyring-backend test)
+
+          source common/common.sh
+          # organization-vs-secrets is the per-service secret of earlier releases;
+          # a release that already runs keeps the account it holds.
+          ensure_agent_account "$RELEASE_NAME" "${{ env.AGENT_ACC }}" \
+            organization-vs-secrets ORGANIZATION_VS_AGENT_MNEMONIC
           echo "AGENT_ADDR=${AGENT_ADDR}" >> "$GITHUB_ENV"
-          echo "Agent account (vs_operator): ${AGENT_ADDR}"
 
       # -----------------------------------------------------------------------
       # BOOTSTRAP-CORPORATION: create organization-vs's own Corporation
@@ -205,15 +205,6 @@ jobs:
       # -----------------------------------------------------------------------
       # DEPLOY: Install/upgrade VS Agent via Helm
       # -----------------------------------------------------------------------
-      - name: Ensure agent secret exists
-        if: inputs.step == 'deploy' || inputs.step == 'all'
-        run: |
-          kubectl create namespace "$CHART_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
-          kubectl -n "$CHART_NAMESPACE" get secret organization-vs-secrets > /dev/null 2>&1 || \
-          kubectl -n "$CHART_NAMESPACE" create secret generic organization-vs-secrets \
-            --from-literal=ORGANIZATION_VS_MNEMONIC="${{ secrets.ORGANIZATION_VS_MNEMONIC }}" \
-            --from-literal=ORGANIZATION_VS_AGENT_MNEMONIC="${{ secrets.ORGANIZATION_VS_AGENT_MNEMONIC }}"
-
       - name: Deploy VS Agent via Helm
         if: inputs.step == 'deploy' || inputs.step == 'all'
         run: |
@@ -282,20 +273,24 @@ jobs:
       # so the workflow can validate the onboarding by itself. On testnet, the
       # issuer lives in another cluster, and this repository holds no kubeconfig
       # for it on purpose: the validation then happens from that cluster.
+      #
+      # A branch with its own ECS Ecosystem (optional, ecs-ecosystem/config.env)
+      # runs the issuer in this namespace instead; set_network_vars names it.
       - name: Port-forward ecs-org-issuer admin API
         if: inputs.step == 'validate-ecs-onboarding' || inputs.step == 'all'
         run: |
-          ECS_NAMESPACE="${ECS_NAMESPACE:-vna-${NETWORK}-1}"
-          if ! kubectl -n "$ECS_NAMESPACE" get svc ecs-org-issuer > /dev/null 2>&1; then
-            echo "::notice::ecs-org-issuer is not reachable from this cluster ($ECS_NAMESPACE). The onboarding is started here and validated from the cluster that hosts the issuer."
+          source common/common.sh
+          set_network_vars "$NETWORK"
+          if ! kubectl -n "$ECS_NAMESPACE" get svc "$ECS_ORG_ISSUER_SERVICE" > /dev/null 2>&1; then
+            echo "::notice::$ECS_ORG_ISSUER_SERVICE is not reachable from this cluster ($ECS_NAMESPACE). The onboarding is started here and validated from the cluster that hosts the issuer."
             echo "ECS_ORG_ISSUER_ADMIN_API=" >> "$GITHUB_ENV"
             exit 0
           fi
-          kubectl port-forward -n "$ECS_NAMESPACE" svc/ecs-org-issuer 3101:3000 &
+          kubectl port-forward -n "$ECS_NAMESPACE" "svc/$ECS_ORG_ISSUER_SERVICE" 3101:3000 &
           echo "ECS_PF_PID=$!" >> "$GITHUB_ENV"
           sleep 5
           curl -sf http://localhost:3101/v2/agent/health/live > /dev/null || {
-            echo "Port-forward to ecs-org-issuer failed — is it running in $ECS_NAMESPACE?"
+            echo "Port-forward to $ECS_ORG_ISSUER_SERVICE failed — is it running in $ECS_NAMESPACE?"
             exit 1
           }
           echo "ECS_ORG_ISSUER_ADMIN_API=http://localhost:3101" >> "$GITHUB_ENV"
