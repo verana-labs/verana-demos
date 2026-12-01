@@ -10,7 +10,7 @@
 # The workflow substitutes __NETWORK__, __VS_NAME__, __CORPORATION_ID__ (the
 # issuer Corporation) and __ECS_ECOSYSTEM_DID__.
 chartSource: oci://registry-1.docker.io/veranalabs/vs-agent-chart
-chartVersion: v2.0.0-dev.141
+chartVersion: v2.0.0-mldsa.1
 
 global:
   domain: __VS_NAME__.demos.__NETWORK__.verana.network
@@ -56,6 +56,11 @@ ingress:
     host: ""
 
 extraEnv:
+  # vs/devnet-pqvc: sign the VTJSC, the ECS credentials and the Linked VPs
+  # with ML-DSA-44 (pqvc issue 03). Needs a fresh wallet and DID: never switch
+  # a running agent to it.
+  - name: DATA_INTEGRITY_CRYPTOSUITE
+    value: "mldsa44-jcs-2024"
   - name: AGENT_LOG_LEVEL
     value: "debug"
   - name: VERANA_GAS_PRICE
