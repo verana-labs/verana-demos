@@ -5,7 +5,8 @@ Demo ecosystem with five Verifiable Services and an interactive playground, depl
 ## Architecture
 
 ```
-ecs-ecosystem            ← Shared ECS authority (verana-deploy, not this repo)
+ecs-ecosystem            ← Shared ECS authority (verana-deploy, not this repo; a branch
+                           may run its own instead, see "Optional: a private ECS Ecosystem")
 └── organization-vs      ← Parent organization (ECS credentials, own Ecosystem + schema)
     ├── issuer-chatbot-vs    ← Issues credentials via DIDComm chatbot
     ├── issuer-web-vs        ← Issues credentials via web form + QR code
@@ -16,7 +17,7 @@ ecs-ecosystem            ← Shared ECS authority (verana-deploy, not this repo)
 
 **One Corporation for the whole organization.** `organization-vs` owns it; the four child services join it. The DID ownership invariant of the VPR binds each DID to a single Corporation, and it lets one Corporation own any number of DIDs, so a Corporation per service is neither needed nor correct. The `deploy` step of each child workflow resolves the Corporation from organization-vs's DID, so no child carries a `CORPORATION_ID`.
 
-**One operator account, one agent account per service.** The Corporation operator (`USER_ACC`, organization-vs's) holds the blanket `OperatorAuthorization` and signs every provisioning transaction. Each service has its own account (`AGENT_ACC`), the `vs_operator` of its Participant entries, which lets its agent send `TriggerResolver` and `CreateOrUpdateParticipantSession` on its own behalf. The chain forbids one account from holding both authorization types, so they must be different accounts.
+**One operator account, one agent account per service.** The Corporation operator (`USER_ACC`, organization-vs's) holds the blanket `OperatorAuthorization` and signs every provisioning transaction. Each service has its own account (`AGENT_ACC`), the `vs_operator` of its Participant entries, which lets its agent send `TriggerResolver` and `CreateOrUpdateParticipantSession` on its own behalf. The chain forbids one account from holding both authorization types, so they must be different accounts. Only the operator is a repository secret; the workflows make each agent account on its first deployment and keep it in the cluster (see [Secrets and accounts](#secrets-and-accounts)).
 
 **The agent reacts to chain events.** Scripts no longer drive credential issuance through the admin API. They create the on-chain objects and the Participant entries; the agent notices, publishes its VTJSCs, self-issues what it may, and answers the onboarding processes.
 
@@ -72,14 +73,22 @@ All services discover the **AnonCreds credential definition** by querying `/reso
 common/
   common.sh             # Shared shell helpers
   vt-schema/            # Shared schema-discovery module (@verana-demos/vt-schema)
+
+ecs-ecosystem/          # OPTIONAL private ECS Ecosystem (workflow 0), off by default
+  config.env            # OWN_ECS_ECOSYSTEM switch, accounts, Corporations, ECS schema URLs
+  deployment.yaml       # ECS Ecosystem agent
+  scripts/ecs.sh        # Helpers of workflow 0
+ecs-org-issuer/
+  deployment.yaml       # ECS Organization credential issuer agent
 ```
 
 ## GitHub Actions Workflows
 
-Workflows are numbered to indicate deployment order. **Run them in order** when setting up a new ecosystem.
+Workflows are numbered to indicate deployment order. **Run them in order** when setting up a new ecosystem. Workflow 0 is optional, and most branches skip it: run it only on a branch that has its own ECS Ecosystem (see [Optional: a private ECS Ecosystem](#optional-a-private-ecs-ecosystem)).
 
 | # | Workflow | Steps |
 |---|---------|-------|
+| 0 | *Optional:* Deploy private ECS Ecosystem | `bootstrap-corporations` · `deploy` · `create-ecs-schemas` · `onboard-org-issuer` · `onboard-ecs-ecosystem` · `all` |
 | 1 | Deploy Organization VS | `bootstrap-corporation` · `deploy` · `validate-ecs-onboarding` · `create-example-ecosystem` · `all` |
 | 2 | Deploy Issuer Chatbot VS | `deploy` · `onboard-issuer` · `deploy-chatbot` · `all` |
 | 3 | Deploy Verifier Chatbot VS | `deploy` · `onboard-verifier` · `deploy-chatbot` · `all` |
@@ -95,7 +104,41 @@ The `onboard-*` step of a child does three things in order: it provisions the Se
 
 1. Create a branch: `vs/devnet-<name>`
 2. Edit each service's `config.env` and `deployment.yaml` as needed
-3. Run workflows **in order** from GitHub Actions (manual dispatch)
+3. Run workflows **in order** from GitHub Actions (manual dispatch), starting at workflow 1
+
+### Optional: a private ECS Ecosystem
+
+Skip this section unless a demo needs it. By default every branch joins the shared ECS Ecosystem that [verana-deploy](https://github.com/verana-labs/verana-deploy) runs on the network (`ecs-ecosystem` and `ecs-org-issuer`), and workflow 0 refuses to run.
+
+A branch can run its own ECS Ecosystem instead, when it needs ECS credentials the shared one cannot give: for example ECS credentials signed with another cryptosuite, or a vs-agent build that the shared Ecosystem does not run yet. That takes two agents, each in its own Corporation, because the chain gives the ECOSYSTEM role no `VSOperatorAuthorization`, so an Ecosystem agent cannot issue its own Ecosystem's Organization credentials:
+
+- `ecs-ecosystem-<name>` owns the Ecosystem and the five ECS schemas (Organization, Persona, Service, UserAgent, Badge), and publishes their VTJSCs.
+- `ecs-org-issuer-<name>` holds the ISSUER entry on the Organization schema and signs every Organization credential of that Ecosystem.
+
+To use it on a `vs/<network>-<name>` branch:
+
+1. Make sure the Corporation operator (`ORGANIZATION_VS_MNEMONIC`) has the funds for two more Corporations. It operates them too, so no new secret is needed, and both agents get their own accounts like every other agent (see [Secrets and accounts](#secrets-and-accounts)).
+2. Set `OWN_ECS_ECOSYSTEM="true"` in `ecs-ecosystem/config.env` on the branch. Never on `main`.
+3. Run workflow 0 with step `all`. It creates both Corporations, deploys both agents to `ecs-ecosystem.<name>.demos.<network>.verana.network` and `ecs-org-issuer.<name>.demos.<network>.verana.network`, creates the Ecosystem, the ECS schemas and their roots, onboards the issuer, and gives the ECS Ecosystem agent its own Service and Organization credentials. Copy the two Corporation ids it prints into `ecs-ecosystem/config.env`, so later runs reuse them.
+4. Run workflows 1 to 6 as usual. With the switch on, `set_network_vars` (`common/common.sh`) points them at the private Ecosystem: its DID becomes `TRUSTED_ECS_ECOSYSTEM_DIDS` of every agent, and workflow 1 validates the Organization onboarding of organization-vs on `ecs-org-issuer-<name>`.
+
+Every step of workflow 0 is idempotent, and each one can run alone. The indexer treats a private ECS Ecosystem like the shared one only while it enforces no ECS Ecosystem allowlist (`ECS_ECOSYSTEM_DIDS`), which is the case on devnet today.
+
+To remove it, uninstall the two Helm releases and delete their PVCs in the namespace. Back up their `ecs-*-<name>-verana-account` secrets before you delete them. The on-chain Corporations, Ecosystem and schemas stay.
+
+### Secrets and accounts
+
+The repository holds one Verana secret, `ORGANIZATION_VS_MNEMONIC`: the Corporation operator. It holds the `OperatorAuthorization` of every Corporation the workflows create, signs every provisioning transaction, and pays for each new Corporation, so it is the only account to fund (`./common/faucet-fund.sh devnet 50000000 < operator-mnemonic.txt`). The other repository secrets are `KUBECONFIG_VERANA_DEV` and `K8S_NAMESPACE`.
+
+Each agent has its own Verana account, the `vs_operator` of its Participant entries. The chain forbids one account from holding both authorization types. No repository secret holds these accounts:
+
+- The workflow makes the account the first time it deploys a release (`ensure_agent_account` in `common/common.sh`) and keeps its mnemonic only in the Kubernetes secret `<release>-verana-account` (key `mnemonic`). The chart passes it to the agent as `VERANA_ACCOUNT_MNEMONIC`.
+- The account needs no funds. The fee grant of its first `VSOperatorAuthorization` opens it on chain, and the Corporation pays its fees.
+- Release names carry the branch name (`<name>`, `issuer-chatbot-<name>`, …), so every `vs/<network>-<name>` branch gets its own agent accounts, even in a shared namespace.
+
+**Back up `<release>-verana-account` before you delete it.** The Participant entries of an agent name its account, and the chain never changes that field: a lost account means revoking those entries and creating them again.
+
+**Migration from per-service secrets.** Earlier versions read each agent account from a repository secret (`ORGANIZATION_VS_AGENT_MNEMONIC`, `ISSUER_CHATBOT_VS_AGENT_MNEMONIC`, …) and copied it into a Kubernetes secret per service (`organization-vs-secrets`, `issuer-chatbot-vs-secrets`, …). A release that already runs keeps that account: on its next run the workflow copies it into `<release>-verana-account`. A release that does not run yet gets a new account. Once every running branch has run its workflows again, the five `*_AGENT_MNEMONIC` repository secrets and the `*-vs-secrets` Kubernetes secrets can go.
 
 ### Ingresses
 
@@ -156,5 +199,5 @@ The playground (`playground/`) is a Next.js + TailwindCSS single-page applicatio
 
 ## Related
 
-- [verana-deploy](https://github.com/verana-labs/verana-deploy) — the shared `ecs-ecosystem` and `ecs-org-issuer` deployments these demos depend on
+- [verana-deploy](https://github.com/verana-labs/verana-deploy) — the shared `ecs-ecosystem` and `ecs-org-issuer` deployments these demos depend on, unless a branch runs its own (workflow 0)
 - [vs-agent](https://github.com/verana-labs/vs-agent) — the agent every service runs

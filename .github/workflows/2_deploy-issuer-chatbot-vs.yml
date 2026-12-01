@@ -76,29 +76,33 @@ jobs:
           chmod +x /usr/local/bin/veranad
           veranad version
 
-      # Two accounts. The Corporation operator signs every provisioning transaction and belongs
-      # to organization-vs; the agent account becomes the vs_operator of this service's
-      # Participant entries. [MOD-DE-MSG-5-2] makes the two mutually exclusive for one grantee.
-      - name: Import accounts from mnemonics
+      # Two accounts. The Corporation operator (ORGANIZATION_VS_MNEMONIC, the only
+      # Verana secret of this repository) signs every provisioning transaction and
+      # belongs to organization-vs. The agent account becomes the vs_operator of this
+      # service's Participant entries; ensure_agent_account makes it on the first
+      # deployment and keeps it in the Kubernetes secret <release>-verana-account.
+      # [MOD-DE-MSG-5-2] makes the two mutually exclusive for one grantee.
+      - name: Import accounts
         if: inputs.step != 'deploy-chatbot'
         env:
           OPERATOR_MNEMONIC: ${{ secrets.ORGANIZATION_VS_MNEMONIC }}
-          AGENT_MNEMONIC: ${{ secrets.ISSUER_CHATBOT_VS_AGENT_MNEMONIC }}
+          CHART_NAMESPACE: ${{ secrets.K8S_NAMESPACE }}
         run: |
-          for name in OPERATOR_MNEMONIC AGENT_MNEMONIC; do
-            if [ -z "${!name}" ]; then
-              echo "::error::Repository secret for ${name} is empty. Set ORGANIZATION_VS_MNEMONIC and ISSUER_CHATBOT_VS_AGENT_MNEMONIC as repository secrets."
-              exit 1
-            fi
-          done
-          echo "$OPERATOR_MNEMONIC" | veranad keys add "${{ env.USER_ACC }}" --recover --keyring-backend test
+          if [ -z "$OPERATOR_MNEMONIC" ]; then
+            echo "::error::Repository secret ORGANIZATION_VS_MNEMONIC is empty."
+            exit 1
+          fi
+          echo "$OPERATOR_MNEMONIC" | veranad keys add "${{ env.USER_ACC }}" --recover --keyring-backend test > /dev/null
           USER_ACC_ADDR=$(veranad keys show "${{ env.USER_ACC }}" -a --keyring-backend test)
           echo "USER_ACC_ADDR=${USER_ACC_ADDR}" >> "$GITHUB_ENV"
           echo "Corporation operator: ${USER_ACC_ADDR}"
-          echo "$AGENT_MNEMONIC" | veranad keys add "${{ env.AGENT_ACC }}" --recover --keyring-backend test
-          AGENT_ADDR=$(veranad keys show "${{ env.AGENT_ACC }}" -a --keyring-backend test)
+
+          source common/common.sh
+          # issuer-chatbot-vs-secrets is the per-service secret of earlier releases; a
+          # release that already runs keeps the account it holds.
+          ensure_agent_account "issuer-chatbot-${VS_NAME}" "${{ env.AGENT_ACC }}" \
+            issuer-chatbot-vs-secrets ISSUER_CHATBOT_VS_AGENT_MNEMONIC
           echo "AGENT_ADDR=${AGENT_ADDR}" >> "$GITHUB_ENV"
-          echo "Agent account (vs_operator): ${AGENT_ADDR}"
 
       - name: Resolve organization-vs DID
         if: inputs.step == 'deploy' || inputs.step == 'onboard-issuer' || inputs.step == 'all'
@@ -152,14 +156,6 @@ jobs:
           echo "CHART_NAMESPACE=${CHART_NAMESPACE}" >> "$GITHUB_ENV"
           echo "RELEASE_NAME=${RELEASE_NAME}" >> "$GITHUB_ENV"
           echo "INGRESS_HOST=${INGRESS_HOST}" >> "$GITHUB_ENV"
-
-      - name: Ensure agent secret exists
-        if: inputs.step == 'deploy' || inputs.step == 'all'
-        run: |
-          kubectl create namespace "$CHART_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
-          kubectl -n "$CHART_NAMESPACE" get secret issuer-chatbot-vs-secrets > /dev/null 2>&1 || \
-          kubectl -n "$CHART_NAMESPACE" create secret generic issuer-chatbot-vs-secrets \
-            --from-literal=ISSUER_CHATBOT_VS_AGENT_MNEMONIC="${{ secrets.ISSUER_CHATBOT_VS_AGENT_MNEMONIC }}"
 
       - name: Deploy VS Agent via Helm
         if: inputs.step == 'deploy' || inputs.step == 'all'

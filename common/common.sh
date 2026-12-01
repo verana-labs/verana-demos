@@ -59,6 +59,33 @@ set_network_vars() {
   FAUCET_URL="${FAUCET_URL:-https://faucet.${network}.verana.network}"
   INDEXER_URL="${INDEXER_URL:-https://idx.${network}.verana.network}"
 
+  # OPTIONAL: a private ECS Ecosystem for this branch (ecs-ecosystem/config.env,
+  # workflow 0). Off by default, and then every value below points at the shared
+  # ECS Ecosystem. Read only the switch: the rest of that file is workflow 0's.
+  if [ -z "${OWN_ECS_ECOSYSTEM:-}" ]; then
+    local ecs_config
+    ecs_config="$(dirname "${BASH_SOURCE[0]}")/../ecs-ecosystem/config.env"
+    if [ -f "$ecs_config" ]; then
+      OWN_ECS_ECOSYSTEM=$(. "$ecs_config" > /dev/null 2>&1; echo "${OWN_ECS_ECOSYSTEM:-false}")
+    fi
+  fi
+  OWN_ECS_ECOSYSTEM="${OWN_ECS_ECOSYSTEM:-false}"
+  if [ "$OWN_ECS_ECOSYSTEM" = "true" ]; then
+    if [ -z "${VS_NAME:-}" ]; then
+      err "OWN_ECS_ECOSYSTEM=true needs VS_NAME, the <name> of the vs/${network}-<name> branch"
+      exit 1
+    fi
+    ECS_ECOSYSTEM_PUBLIC_URL="${ECS_ECOSYSTEM_PUBLIC_URL:-https://ecs-ecosystem.${VS_NAME}.demos.${network}.verana.network}"
+    ECS_ORG_ISSUER_PUBLIC_URL="${ECS_ORG_ISSUER_PUBLIC_URL:-https://ecs-org-issuer.${VS_NAME}.demos.${network}.verana.network}"
+    # Workflow 0 deploys both agents next to the demo services.
+    ECS_NAMESPACE="${ECS_NAMESPACE:-${CHART_NAMESPACE:-verana-demos}}"
+    ECS_ORG_ISSUER_SERVICE="${ECS_ORG_ISSUER_SERVICE:-ecs-org-issuer-${VS_NAME}}"
+  fi
+  # Namespace and Service of the ECS Organization issuer, for the port-forward
+  # that validates an onboarding request.
+  ECS_NAMESPACE="${ECS_NAMESPACE:-vna-${network}-1}"
+  ECS_ORG_ISSUER_SERVICE="${ECS_ORG_ISSUER_SERVICE:-ecs-org-issuer}"
+
   # The shared ECS Ecosystem VS Agent (verana-deploy/scripts/ecs-ecosystem).
   # It defines the ECS schemas. It does NOT issue the Organization
   # credentials — see ECS_ORG_ISSUER_* below.
@@ -85,6 +112,7 @@ set_network_vars() {
   export CHAIN_ID NODE_RPC FEES FAUCET_URL INDEXER_URL
   export ECS_ECOSYSTEM_PUBLIC_URL ECS_ECOSYSTEM_DID ECS_ECOSYSTEM_ADMIN_API
   export ECS_ORG_ISSUER_PUBLIC_URL ECS_ORG_ISSUER_ADMIN_API
+  export OWN_ECS_ECOSYSTEM ECS_NAMESPACE ECS_ORG_ISSUER_SERVICE
 }
 
 # ---------------------------------------------------------------------------
@@ -342,6 +370,77 @@ require_user_acc_addr() {
     err "Could not derive an address for '$USER_ACC'. Is the key in the keyring?"
     return 1
   fi
+}
+
+# Make sure that an agent has its own Verana account, and import it into the
+# keyring. The repository holds one Verana secret only, the Corporation operator
+# (ORGANIZATION_VS_MNEMONIC). Each agent's mnemonic is made here, the first time
+# its release is deployed, and kept only in the Kubernetes secret
+# "<release>-verana-account" (key "mnemonic"), which the chart passes to the
+# agent as VERANA_ACCOUNT_MNEMONIC. Release names carry the branch name, so every
+# vs/<network>-<name> branch gets its own agent accounts.
+#
+# The account needs no funds: the fee grant of its first VSOperatorAuthorization
+# opens it on chain, and the Corporation pays its fees.
+#
+# Migration: a release that already runs with an account from the former
+# per-service secret (legacy_secret/legacy_key) keeps that account, because its
+# Participant entries name it as vs_operator, a field the chain never changes.
+# A release that does not run yet always gets a new account.
+#
+# CAUTION: deleting "<release>-verana-account" loses the account. Back it up
+# before you remove a demo.
+#
+# Requires CHART_NAMESPACE and a kubeconfig. Sets AGENT_ADDR.
+# Usage: ensure_agent_account <release> <keyring_name> [legacy_secret legacy_key]
+ensure_agent_account() {
+  local release=$1
+  local key=$2
+  local legacy_secret="${3:-}"
+  local legacy_key="${4:-}"
+  local secret="${release}-verana-account"
+  local mnemonic
+
+  if [ -z "${CHART_NAMESPACE:-}" ]; then
+    err "CHART_NAMESPACE is not set"
+    return 1
+  fi
+
+  mnemonic=$(kubectl -n "$CHART_NAMESPACE" get secret "$secret" -o jsonpath='{.data.mnemonic}' 2>/dev/null \
+    | base64 -d 2>/dev/null || true)
+  if [ -z "$mnemonic" ]; then
+    if [ -n "$legacy_secret" ] && helm status "$release" -n "$CHART_NAMESPACE" > /dev/null 2>&1; then
+      mnemonic=$(kubectl -n "$CHART_NAMESPACE" get secret "$legacy_secret" -o jsonpath="{.data.${legacy_key}}" 2>/dev/null \
+        | base64 -d 2>/dev/null || true)
+      [ -n "$mnemonic" ] && log "Keeping the account of the running release ${release} (from ${legacy_secret})"
+    fi
+    if [ -z "$mnemonic" ]; then
+      log "Creating the Verana account of ${release}..."
+      mnemonic=$(veranad keys mnemonic 2>/dev/null || true)
+    fi
+    if [ -z "$mnemonic" ]; then
+      err "Could not create a mnemonic for ${release}"
+      return 1
+    fi
+    kubectl create namespace "$CHART_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - > /dev/null
+    kubectl -n "$CHART_NAMESPACE" create secret generic "$secret" --from-literal=mnemonic="$mnemonic" > /dev/null
+    ok "Secret ${secret} created"
+  fi
+  [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$mnemonic"
+
+  veranad keys delete "$key" --keyring-backend test -y > /dev/null 2>&1 || true
+  echo "$mnemonic" | veranad keys add "$key" --recover --keyring-backend test > /dev/null 2>&1
+  AGENT_ADDR=$(veranad keys show "$key" -a --keyring-backend test 2>/dev/null) || true
+  if [ -z "$AGENT_ADDR" ]; then
+    err "Could not import the account of ${release}"
+    return 1
+  fi
+  if [ -n "${USER_ACC_ADDR:-}" ] && [ "$AGENT_ADDR" = "$USER_ACC_ADDR" ]; then
+    err "The account of ${release} is the Corporation operator. The chain forbids one account from holding both authorization types."
+    return 1
+  fi
+  export AGENT_ADDR
+  ok "Agent account of ${release}: $AGENT_ADDR"
 }
 
 # Ensure veranad account exists and is funded

@@ -10,9 +10,11 @@
 # Usage (the mnemonic comes from stdin, so it stays out of the shell history):
 #   ./common/faucet-fund.sh [devnet|testnet] [amount_uvna] < mnemonic.txt
 #
-#   kubectl get secret -n verana-demos organization-vs-secrets \
-#     -o jsonpath='{.data.ORGANIZATION_VS_MNEMONIC}' | base64 -d \
-#     | ./common/faucet-fund.sh devnet 50000000
+#   ./common/faucet-fund.sh devnet 50000000 < operator-mnemonic.txt
+#
+# Only the Corporation operator (the ORGANIZATION_VS_MNEMONIC secret) needs
+# funds. The agent accounts need none: the fee grant of their VS operator
+# authorization opens them on chain, and the Corporation pays their fees.
 #
 # Without an amount, the faucet sends its default (10 VNA). The faucet allows at
 # most 50 VNA per account each hour and 300 VNA each day.
