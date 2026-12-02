@@ -98,7 +98,7 @@ read_agent_did() {
   done
   kill "$pf_pid" 2>/dev/null || true
   if [ -z "$did" ]; then
-    err "Could not read the DID of $release"
+    err "Could not read the DID of $release" >&2
     return 1
   fi
   echo "$did"

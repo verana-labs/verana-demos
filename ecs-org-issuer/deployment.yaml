@@ -10,7 +10,7 @@
 # The workflow substitutes __NETWORK__, __VS_NAME__, __CORPORATION_ID__ (the
 # issuer Corporation) and __ECS_ECOSYSTEM_DID__.
 chartSource: oci://registry-1.docker.io/veranalabs/vs-agent-chart
-chartVersion: v2.0.0-mldsa.1
+chartVersion: v2.0.0-mldsa.2
 
 global:
   domain: __VS_NAME__.demos.__NETWORK__.verana.network
