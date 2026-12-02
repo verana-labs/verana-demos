@@ -176,7 +176,7 @@ jobs:
             if [ -n "${CORPORATION_ID:-}" ]; then
               warn "The chain holds no Corporation $CORPORATION_ID — creating a new one"
             fi
-            create_corporation "did:example:organization-vs-${CHAIN_ID}" "$EGF_DOC_URL"
+            create_corporation "did:example:organization-vs-${VS_NAME}-${CHAIN_ID}" "$EGF_DOC_URL"
             echo "::notice::Corporation created: CORPORATION_ID=$CORPORATION_ID"
           fi
           ensure_operator_authorization "$CORPORATION" "$USER_ACC_ADDR" "$OA_MSGS_ECOSYSTEM"
