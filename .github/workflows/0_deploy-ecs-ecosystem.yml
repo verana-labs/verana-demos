@@ -171,7 +171,9 @@ jobs:
       # The ECS Ecosystem agent trusts the ECS Ecosystem it defines, so its chart
       # names its own DID. That DID exists only after the first start: deploy,
       # read it, and deploy again when it differs. The changed value restarts the
-      # pod. The DID stays the same as long as the PVC lives.
+      # pod. The DID stays the same as long as the PVC lives. A standalone agent
+      # refuses to start with no trusted Ecosystem, so the first start names its
+      # did:web instead.
       - name: Deploy agents
         if: inputs.step == 'deploy' || inputs.step == 'all'
         run: |
@@ -185,8 +187,9 @@ jobs:
           WORK=$(mktemp -d)
           ECO_RELEASE="ecs-ecosystem-${VS_NAME}"
           ECO_DID=$(read_agent_did "$ECO_RELEASE" 3100 2>/dev/null || true)
+          FIRST_DID="${ECO_DID:-did:web:ecs-ecosystem.${VS_NAME}.demos.${NETWORK}.verana.network}"
 
-          render_deployment ecs-ecosystem/deployment.yaml "$ECS_ECOSYSTEM_CORPORATION_ID" "$ECO_DID" "$WORK/ecs-ecosystem"
+          render_deployment ecs-ecosystem/deployment.yaml "$ECS_ECOSYSTEM_CORPORATION_ID" "$FIRST_DID" "$WORK/ecs-ecosystem"
           helm_deploy "$WORK/ecs-ecosystem"
           NEW_DID=$(read_agent_did "$ECO_RELEASE" 3100)
           if [ "$NEW_DID" != "$ECO_DID" ]; then
